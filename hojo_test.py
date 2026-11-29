@@ -40,6 +40,7 @@ def write_wav(path: Path, samples, sample_rate: int) -> None:
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--models-dir", default="./hojo-models")
+    p.add_argument("--download", action="store_true", help="Download the official model bundle from Hugging Face if needed")
     p.add_argument("--output-dir", default="./hojo-test-output")
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--zh-voice", default="hojo_zh_f_01")
@@ -58,6 +59,23 @@ def main() -> int:
 
     models_dir = Path(args.models_dir).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
+    if args.download:
+        try:
+            from huggingface_hub import snapshot_download
+        except Exception as exc:
+            print(f"[ERROR] --download requires huggingface_hub: {exc}", file=sys.stderr)
+            return 2
+        print("[DOWNLOAD] Fetching HojoAI/Hojo-TTS-Light-40M-V2 ...", flush=True)
+        try:
+            snapshot_download(
+                repo_id="HojoAI/Hojo-TTS-Light-40M-V2",
+                local_dir=str(models_dir),
+                allow_patterns=list(MODEL_FILES),
+            )
+        except Exception as exc:
+            print(f"[ERROR] Model download failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
+
     missing = [name for name in MODEL_FILES if not (models_dir / name).is_file()]
     if missing:
         print(f"[ERROR] Hojo model bundle is incomplete: {models_dir}", file=sys.stderr)
