@@ -49,7 +49,6 @@ typedef enum {
 } SystemState;
 
 static volatile int g_system_state = STATE_IDLE;
-static volatile int g_endpoint_processing = 0;
 static int init_wake_word(void);
 // ============= 全局变量 =============
 static volatile int g_running = 1;
@@ -1010,17 +1009,18 @@ int main() {
         return 1;
     }
     
-    if (pthread_create(&g_asr_thread, NULL, vad_asr_thread, NULL) != 0) {
-        fprintf(stderr, "❌ ASR 工作线程创建失败\n");
-        return 1;
-    }
-    g_asr_thread_started = 1;
-    
     if (init_recorder() != 0) {
         fprintf(stderr, "❌ 录音初始化失败\n");
         return 1;
     }
-    
+
+    if (pthread_create(&g_asr_thread, NULL, vad_asr_thread, NULL) != 0) {
+        fprintf(stderr, "❌ ASR 工作线程创建失败\n");
+        stop_recording();
+        return 1;
+    }
+    g_asr_thread_started = 1;
+
     start_recording();
     
     printf("✅ 系统就绪，请说话...\n");
