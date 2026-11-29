@@ -17,8 +17,7 @@
 // ============= 配置 =============
 #define SAMPLE_RATE 16000
 #define BUFFER_SIZE 512
-#define VAD_WINDOW_SIZE 512
-#define MAX_SEGMENT_DURATION 25
+#define AUDIO_QUEUE_CAPACITY 96
 #define TTS_URL "http://127.0.0.1:8080/v1/audio/speech"
 
 
@@ -52,19 +51,17 @@ typedef enum {
 static volatile int g_system_state = STATE_IDLE;
 static volatile int g_endpoint_processing = 0;
 static int init_wake_word(void);
-static void rebuild_kws(void);
-
 // ============= 全局变量 =============
 static volatile int g_running = 1;
 
-static const SherpaOnnxOfflineRecognizer *g_offline_recognizer = NULL;
-static SherpaOnnxVoiceActivityDetector *g_vad = NULL;
+static const SherpaOnnxOnlineRecognizer *g_recognizer = NULL;
+static const SherpaOnnxOnlineStream *g_asr_stream = NULL;
 static pthread_t g_asr_thread;
 static int g_asr_thread_started = 0;
 
 static const SherpaOnnxKeywordSpotter *g_kws = NULL;
 static const SherpaOnnxOnlineStream *g_kws_stream = NULL;
-static int g_wake_word_detected = 0;
+static volatile int g_wake_word_detected = 0;
 
 // OpenSL ES 录音相关
 static SLObjectItf g_engineObject = NULL;
@@ -87,27 +84,26 @@ typedef struct {
     size_t bufferSize;
 } OpenSLESRecorder;
 
-// ============= 音频数据队列 =============
-typedef struct AudioQueue {
-    float* data;
+// ============= 固定容量音频帧队列 =============
+// 录音回调只复制 PCM 并投递，不在 OpenSL ES 回调中运行模型或网络请求。
+typedef struct {
+    float samples[BUFFER_SIZE];
     int size;
-    struct AudioQueue* next;
-} AudioQueue;
+} AudioFrame;
 
-static AudioQueue* g_queue_head = NULL;
-static AudioQueue* g_queue_tail = NULL;
+static AudioFrame g_audio_queue[AUDIO_QUEUE_CAPACITY];
+static size_t g_queue_head = 0;
+static size_t g_queue_tail = 0;
+static size_t g_queue_count = 0;
+static unsigned long g_queue_dropped = 0;
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_queue_cond = PTHREAD_COND_INITIALIZER;
 
 static void clear_audio_queue(void) {
     pthread_mutex_lock(&g_queue_mutex);
-    while (g_queue_head != NULL) {
-        AudioQueue* node = g_queue_head;
-        g_queue_head = node->next;
-        free(node->data);
-        free(node);
-    }
-    g_queue_tail = NULL;
+    g_queue_head = 0;
+    g_queue_tail = 0;
+    g_queue_count = 0;
     pthread_mutex_unlock(&g_queue_mutex);
 }
 
@@ -363,25 +359,6 @@ static char* http_post(const char* url, const char* json_body,
     return response_text;
 }
 
-static void rebuild_kws(void) {
-    printf("[KWS] 重建唤醒词检测器...\n");
-    
-    // 销毁旧的
-    if (g_kws_stream) {
-        SherpaOnnxDestroyOnlineStream(g_kws_stream);
-        g_kws_stream = NULL;
-    }
-    if (g_kws) {
-        SherpaOnnxDestroyKeywordSpotter(g_kws);
-        g_kws = NULL;
-    }
-    
-    // 重新初始化
-    init_wake_word();
-    
-    printf("[KWS] 重建完成\n");
-}
-
 // ============= 调用 TTS（带调用编号诊断）=============
 static volatile unsigned long g_tts_call_sequence = 0;
 
@@ -465,8 +442,7 @@ static void speak_text_with_ids(const char* text, const char* session_id, const 
     //usleep(300000);
     clear_audio_queue();
     
-    // ========== 关键：重建 KWS ==========
-    rebuild_kws();
+    // KWS stream is reset by the audio worker after the assistant response.
     
 }
 
@@ -652,95 +628,74 @@ static void process_recognized_text(const char* text) {
     }
 }
 */
-// ============= 入队/出队 =============
+// ============= 音频帧入队/出队 =============
 static void enqueue_audio(const float* samples, int num_samples) {
-    if (!samples || num_samples <= 0) return;
-    AudioQueue* node = (AudioQueue*)calloc(1, sizeof(AudioQueue));
-    if (!node) return;
-    node->data = (float*)malloc((size_t)num_samples * sizeof(float));
-    if (!node->data) { free(node); return; }
-    memcpy(node->data, samples, (size_t)num_samples * sizeof(float));
-    node->size = num_samples;
-    pthread_mutex_lock(&g_queue_mutex);
-    if (!g_running || g_system_state != STATE_WAKEUP) {
-        pthread_mutex_unlock(&g_queue_mutex);
-        free(node->data); free(node); return;
-    }
-    if (g_queue_tail) { g_queue_tail->next = node; g_queue_tail = node; }
-    else { g_queue_head = g_queue_tail = node; }
-    pthread_cond_broadcast(&g_queue_cond);
-    pthread_mutex_unlock(&g_queue_mutex);
-}
+    if (!samples || num_samples <= 0 || num_samples > BUFFER_SIZE) return;
 
-static AudioQueue* dequeue_audio(void) {
     pthread_mutex_lock(&g_queue_mutex);
-    while (g_queue_head == NULL && g_running) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += 1;
-        pthread_cond_timedwait(&g_queue_cond, &g_queue_mutex, &ts);
+    if (!g_running || g_system_state == STATE_TTS) {
+        pthread_mutex_unlock(&g_queue_mutex);
+        return;
     }
-    
-    AudioQueue* node = g_queue_head;
-    if (node) {
-        g_queue_head = node->next;
-        if (g_queue_head == NULL) {
-            g_queue_tail = NULL;
+
+    // 队列满时丢弃最旧帧，优先保持实时性，避免识别延迟无限累积。
+    if (g_queue_count == AUDIO_QUEUE_CAPACITY) {
+        g_queue_head = (g_queue_head + 1) % AUDIO_QUEUE_CAPACITY;
+        g_queue_count--;
+        g_queue_dropped++;
+        if ((g_queue_dropped % 50) == 1) {
+            fprintf(stderr, "[Audio] queue overflow, dropped=%lu\n", g_queue_dropped);
         }
     }
+
+    AudioFrame* frame = &g_audio_queue[g_queue_tail];
+    memcpy(frame->samples, samples, (size_t)num_samples * sizeof(float));
+    frame->size = num_samples;
+    g_queue_tail = (g_queue_tail + 1) % AUDIO_QUEUE_CAPACITY;
+    g_queue_count++;
+    pthread_cond_signal(&g_queue_cond);
     pthread_mutex_unlock(&g_queue_mutex);
-    return node;
 }
 
-// ============= OpenSL ES 录音回调（检查播放状态）=============
-static void recorder_callback(SLAndroidSimpleBufferQueueItf bq, void* context) {
-    
-    // 正常识别流程
-    float float_buffer[BUFFER_SIZE];
-    for (int i = 0; i < BUFFER_SIZE; i++) {
-        float_buffer[i] = g_recorderBuffer[i] / 32768.0f;
-    }
-    
-    // ========== 唤醒词检测 ==========
-    switch (g_system_state) {
-        case STATE_IDLE:
-            if (!g_wake_word_detected && g_kws && g_kws_stream) {
-                SherpaOnnxOnlineStreamAcceptWaveform(g_kws_stream, SAMPLE_RATE, float_buffer, BUFFER_SIZE);
-                
-                if (SherpaOnnxIsKeywordStreamReady(g_kws, g_kws_stream)) {
-                    SherpaOnnxDecodeKeywordStream(g_kws, g_kws_stream);
-                }
-                
-                const SherpaOnnxKeywordResult *result = SherpaOnnxGetKeywordResult(g_kws, g_kws_stream);
-                if (result && result->keyword && strlen(result->keyword) > 0) {
-                    printf("\n🎯 检测到唤醒词: %s\n", result->keyword);
-                    g_system_state = STATE_WAKEUP;
-                    g_wake_word_detected = 1;
-                    printf("\a");
-                    call_tts(get_random_wake_response());
-                    
-                    SherpaOnnxResetKeywordStream(g_kws, g_kws_stream);
-                }
-                SherpaOnnxDestroyKeywordResult(result);
-            }
-            break;
-            
-        
-        case STATE_WAKEUP:
-            // SenseVoice 是非流式模型：录音回调只投递音频，
-            // 由 VAD 工作线程在完整语句结束后执行识别。
-            if (g_wake_word_detected) enqueue_audio(float_buffer, BUFFER_SIZE);
-            break;
+static int dequeue_audio(float* samples, int* num_samples) {
+    if (!samples || !num_samples) return 0;
 
-        case STATE_TTS:
-            // TTS 播放中，什么都不做，只保持录音循环
-            break;
+    pthread_mutex_lock(&g_queue_mutex);
+    while (g_queue_count == 0 && g_running) {
+        pthread_cond_wait(&g_queue_cond, &g_queue_mutex);
     }
-    
-    if (g_running) {
-        (*g_recorderBufferQueue)->Enqueue(g_recorderBufferQueue, 
-                                               g_recorderBuffer, 
-                                               BUFFER_SIZE * sizeof(short));
+    if (g_queue_count == 0) {
+        pthread_mutex_unlock(&g_queue_mutex);
+        return 0;
+    }
+
+    AudioFrame* frame = &g_audio_queue[g_queue_head];
+    *num_samples = frame->size;
+    memcpy(samples, frame->samples, (size_t)frame->size * sizeof(float));
+    g_queue_head = (g_queue_head + 1) % AUDIO_QUEUE_CAPACITY;
+    g_queue_count--;
+    pthread_mutex_unlock(&g_queue_mutex);
+    return 1;
+}
+
+// ============= OpenSL ES 录音回调 =============
+// 回调中只做 PCM 转换、入队和重新提交录音缓冲区；KWS/ASR/HTTP 全部由工作线程处理。
+static void recorder_callback(SLAndroidSimpleBufferQueueItf bq, void* context) {
+    (void)bq;
+    (void)context;
+
+    if (g_system_state != STATE_TTS) {
+        float float_buffer[BUFFER_SIZE];
+        for (int i = 0; i < BUFFER_SIZE; i++) {
+            float_buffer[i] = g_recorderBuffer[i] / 32768.0f;
+        }
+        enqueue_audio(float_buffer, BUFFER_SIZE);
+    }
+
+    if (g_running && g_recorderBufferQueue) {
+        (*g_recorderBufferQueue)->Enqueue(
+            g_recorderBufferQueue, g_recorderBuffer,
+            BUFFER_SIZE * sizeof(short));
     }
 }
 
@@ -819,7 +774,7 @@ static int init_wake_word(void) {
     config.model_config.transducer.decoder = "./sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx";
     config.model_config.transducer.joiner = "./sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx";
     config.model_config.tokens = "./sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt";
-    config.model_config.num_threads = 2;
+    config.model_config.num_threads = 1;
     config.model_config.provider = "cpu";
     config.model_config.debug = 0;
     
@@ -852,126 +807,170 @@ static int init_wake_word(void) {
     return 0;
 }
 
-// ============= 初始化 ASR =============
+// ============= 初始化流式双语 Zipformer ASR =============
 static int init_asr(void) {
-    SherpaOnnxOfflineRecognizerConfig config;
+    SherpaOnnxOnlineRecognizerConfig config;
     memset(&config, 0, sizeof(config));
 
-    const char *model_path =
-        "./sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/model.int8.onnx";
-    const char *tokens_path =
-        "./sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/tokens.txt";
+    const char *model_dir =
+        "./sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16-mobile";
+    const char *encoder =
+        "./sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16-mobile/encoder-epoch-99-avg-1.int8.onnx";
+    const char *decoder =
+        "./sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16-mobile/decoder-epoch-99-avg-1.onnx";
+    const char *joiner =
+        "./sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16-mobile/joiner-epoch-99-avg-1.int8.onnx";
+    const char *tokens =
+        "./sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16-mobile/tokens.txt";
+    const char *bpe_vocab =
+        "./sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16-mobile/bpe.model";
 
-    if (!SherpaOnnxFileExists(model_path) || !SherpaOnnxFileExists(tokens_path)) {
-        fprintf(stderr, "SenseVoice model files missing. Expected directory: "
-                        "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09\n");
+    if (!SherpaOnnxFileExists(encoder) ||
+        !SherpaOnnxFileExists(decoder) ||
+        !SherpaOnnxFileExists(joiner) ||
+        !SherpaOnnxFileExists(tokens) ||
+        !SherpaOnnxFileExists(bpe_vocab)) {
+        fprintf(stderr,
+                "Small bilingual Zipformer Mobile model files missing. "
+                "Expected root model files under %s\n", model_dir);
         return -1;
     }
 
     config.feat_config.sample_rate = SAMPLE_RATE;
     config.feat_config.feature_dim = 80;
-    config.model_config.sense_voice.model = model_path;
-    config.model_config.sense_voice.language = "auto";
-    config.model_config.sense_voice.use_itn = 1;
-    config.model_config.tokens = tokens_path;
-    config.model_config.num_threads = 2;
+    config.model_config.transducer.encoder = encoder;
+    config.model_config.transducer.decoder = decoder;
+    config.model_config.transducer.joiner = joiner;
+    config.model_config.tokens = tokens;
+    config.model_config.modeling_unit = "bpe";
+    config.model_config.bpe_vocab = bpe_vocab;
+    config.model_config.num_threads = 1;
     config.model_config.provider = "cpu";
     config.model_config.debug = 0;
+
     config.decoding_method = "greedy_search";
     config.max_active_paths = 4;
+    config.enable_endpoint = 1;
+    // Keep a generous pause window so the recognizer does not submit mid-sentence.
+    config.rule1_min_trailing_silence = 3.0f;
+    config.rule2_min_trailing_silence = 2.8f;
+    config.rule3_min_utterance_length = 300.0f;
 
-    printf("Loading SenseVoiceSmall INT8 (2 threads)...\n");
-    g_offline_recognizer = SherpaOnnxCreateOfflineRecognizer(&config);
-    if (!g_offline_recognizer) {
-        fprintf(stderr, "SenseVoice ASR initialization failed\n");
+    printf("Loading Small Bilingual Zipformer Mobile INT8 (1 thread)...\n");
+    g_recognizer = SherpaOnnxCreateOnlineRecognizer(&config);
+    if (!g_recognizer) {
+        fprintf(stderr, "Small bilingual Zipformer ASR initialization failed\n");
         return -1;
     }
-    printf("SenseVoiceSmall multilingual ASR initialized\n");
+
+    g_asr_stream = SherpaOnnxCreateOnlineStream(g_recognizer);
+    if (!g_asr_stream) {
+        fprintf(stderr, "Failed to create online ASR stream\n");
+        SherpaOnnxDestroyOnlineRecognizer(g_recognizer);
+        g_recognizer = NULL;
+        return -1;
+    }
+
+    printf("Small Bilingual Zipformer Mobile streaming ASR initialized\n");
     return 0;
 }
 
-// ============= 初始化 VAD =============
-static int init_vad(void) {
-    SherpaOnnxVadModelConfig vad_config;
-    memset(&vad_config, 0, sizeof(vad_config));
-    
-    vad_config.silero_vad.model = "./silero_vad.onnx";
-    vad_config.silero_vad.threshold = 0.5;
-    // Offline SenseVoice needs a complete utterance; retain the ~3s pause tolerance.
-    vad_config.silero_vad.min_silence_duration = 2.8;
-    vad_config.silero_vad.min_speech_duration = 0.25;
-    vad_config.silero_vad.max_speech_duration = MAX_SEGMENT_DURATION;
-    vad_config.silero_vad.window_size = VAD_WINDOW_SIZE;
-    vad_config.sample_rate = SAMPLE_RATE;
-    vad_config.num_threads = 1;
-    vad_config.debug = 0;
-    
-    g_vad = (SherpaOnnxVoiceActivityDetector*)SherpaOnnxCreateVoiceActivityDetector(&vad_config, 30);
-    if (!g_vad) return -1;
-    
-    printf("✅ VAD 初始化成功\n");
-    return 0;
-}
-
-// ============= VAD + ASR 处理线程 =============
+// ============= KWS + 流式 ASR 工作线程 =============
 static void* vad_asr_thread(void* arg) {
     (void)arg;
+    char last_partial[4096] = {0};
+    float frame[BUFFER_SIZE];
+    int frame_size = 0;
+
     while (g_running) {
-        AudioQueue* node = dequeue_audio();
-        if (!node) continue;
+        if (!dequeue_audio(frame, &frame_size)) continue;
 
-        if (g_system_state == STATE_WAKEUP && g_wake_word_detected) {
-            SherpaOnnxVoiceActivityDetectorAcceptWaveform(g_vad, node->data, node->size);
-        }
-        free(node->data);
-        free(node);
+        int state = g_system_state;
+        if (state == STATE_TTS) continue;
 
-        while (g_running && g_system_state == STATE_WAKEUP &&
-               g_wake_word_detected && !SherpaOnnxVoiceActivityDetectorEmpty(g_vad)) {
-            const SherpaOnnxSpeechSegment* segment =
-                SherpaOnnxVoiceActivityDetectorFront(g_vad);
-            if (!segment) {
-                SherpaOnnxVoiceActivityDetectorPop(g_vad);
-                continue;
-            }
-            // Front() returns an owned copy, so dequeue the detector segment now.
-            // This also keeps Reset() below from being followed by Pop() on an empty queue.
-            SherpaOnnxVoiceActivityDetectorPop(g_vad);
-
-            if (segment->samples && segment->n > 0) {
-                const SherpaOnnxOfflineStream* stream =
-                    SherpaOnnxCreateOfflineStream(g_offline_recognizer);
-                if (stream) {
-                    SherpaOnnxAcceptWaveformOffline(
-                        stream, SAMPLE_RATE, segment->samples, segment->n);
-                    SherpaOnnxDecodeOfflineStream(g_offline_recognizer, stream);
-                    const SherpaOnnxOfflineRecognizerResult* result =
-                        SherpaOnnxGetOfflineStreamResult(stream);
-
-                    if (result && result->text && result->text[0] != '\0') {
-                        char final_text[4096];
-                        snprintf(final_text, sizeof(final_text), "%s", result->text);
-                        if (__sync_lock_test_and_set(&g_endpoint_processing, 1) == 0) {
-                            g_system_state = STATE_TTS;
-                            g_wake_word_detected = 0;
-                            clear_audio_queue();
-                            SherpaOnnxVoiceActivityDetectorReset(g_vad);
-                            printf("\n📝 SenseVoice 识别结果: %s\n", final_text);
-                            process_recognized_text(final_text);
-                            g_system_state = STATE_IDLE;
-                            __sync_lock_release(&g_endpoint_processing);
-                        }
-                    } else {
-                        printf("[ASR] SenseVoice returned no text (%d samples)\n", segment->n);
-                    }
-                    if (result) SherpaOnnxDestroyOfflineRecognizerResult(result);
-                    SherpaOnnxDestroyOfflineStream(stream);
-                } else {
-                    fprintf(stderr, "[ASR] Failed to create SenseVoice stream\n");
+        // 空闲状态只运行 KWS；推理和唤醒应答 HTTP 请求均不在录音回调中执行。
+        if (state == STATE_IDLE) {
+            if (!g_wake_word_detected && g_kws && g_kws_stream) {
+                SherpaOnnxOnlineStreamAcceptWaveform(
+                    g_kws_stream, SAMPLE_RATE, frame, frame_size);
+                while (SherpaOnnxIsKeywordStreamReady(g_kws, g_kws_stream)) {
+                    SherpaOnnxDecodeKeywordStream(g_kws, g_kws_stream);
                 }
-            }
 
-            SherpaOnnxDestroySpeechSegment(segment);
+                const SherpaOnnxKeywordResult *keyword_result =
+                    SherpaOnnxGetKeywordResult(g_kws, g_kws_stream);
+                if (keyword_result && keyword_result->keyword &&
+                    keyword_result->keyword[0] != '\0') {
+                    char wake_text[128];
+                    snprintf(wake_text, sizeof(wake_text), "%s",
+                             get_random_wake_response());
+                    printf("\n🎯 检测到唤醒词: %s\n", keyword_result->keyword);
+                    printf("\a");
+                    g_wake_word_detected = 1;
+                    g_system_state = STATE_TTS;
+                    SherpaOnnxResetKeywordStream(g_kws, g_kws_stream);
+                    SherpaOnnxDestroyKeywordResult(keyword_result);
+
+                    clear_audio_queue();
+                    call_tts(wake_text);
+                    clear_audio_queue();
+                    if (g_running) {
+                        g_system_state = STATE_WAKEUP;
+                        printf("[ASR] 已唤醒，请说出指令\n");
+                    }
+                    continue;
+                }
+                SherpaOnnxDestroyKeywordResult(keyword_result);
+            }
+            continue;
+        }
+
+        if (state != STATE_WAKEUP || !g_wake_word_detected ||
+            !g_recognizer || !g_asr_stream) continue;
+
+        SherpaOnnxOnlineStreamAcceptWaveform(
+            g_asr_stream, SAMPLE_RATE, frame, frame_size);
+        while (SherpaOnnxIsOnlineStreamReady(g_recognizer, g_asr_stream)) {
+            SherpaOnnxDecodeOnlineStream(g_recognizer, g_asr_stream);
+        }
+
+        const SherpaOnnxOnlineRecognizerResult *result =
+            SherpaOnnxGetOnlineStreamResult(g_recognizer, g_asr_stream);
+        if (result && result->text && result->text[0] != '\0' &&
+            strcmp(last_partial, result->text) != 0) {
+            snprintf(last_partial, sizeof(last_partial), "%s", result->text);
+            printf("\r🎙️ 识别中: %-80s", last_partial);
+            fflush(stdout);
+        }
+
+        int is_endpoint =
+            SherpaOnnxOnlineStreamIsEndpoint(g_recognizer, g_asr_stream);
+        char final_text[4096] = {0};
+        if (is_endpoint && result && result->text && result->text[0] != '\0') {
+            snprintf(final_text, sizeof(final_text), "%s", result->text);
+        }
+        if (result) SherpaOnnxDestroyOnlineRecognizerResult(result);
+
+        if (is_endpoint) {
+            SherpaOnnxOnlineStreamReset(g_recognizer, g_asr_stream);
+            last_partial[0] = '\0';
+            if (final_text[0] != '\0') {
+                printf("\n📝 识别结果: %s\n", final_text);
+                g_system_state = STATE_TTS;
+                g_wake_word_detected = 0;
+                clear_audio_queue();
+                process_recognized_text(final_text);
+                clear_audio_queue();
+                if (g_kws && g_kws_stream) {
+                    SherpaOnnxResetKeywordStream(g_kws, g_kws_stream);
+                }
+                if (g_running) {
+                    g_system_state = STATE_IDLE;
+                    printf("[ASR] 本轮交互完成，等待唤醒词\n");
+                }
+            } else {
+                printf("\n[ASR] Endpoint detected without text; continue listening\n");
+            }
         }
     }
     return NULL;
@@ -989,7 +988,7 @@ static void signal_handler(int sig) {
 int main() {
     signal(SIGINT, signal_handler);
     
-    printf("🚀 VAD + ASR + LLM 语音助手启动\n");
+    printf("🚀 Streaming Zipformer + KWS + OpenCode 语音助手启动\n");
     printf("================================\n");
     
     curl_global_init(CURL_GLOBAL_ALL);
@@ -1011,11 +1010,6 @@ int main() {
         return 1;
     }
     
-    if (init_vad() != 0) {
-        fprintf(stderr, "❌ VAD 初始化失败\n");
-        return 1;
-    }
-
     if (pthread_create(&g_asr_thread, NULL, vad_asr_thread, NULL) != 0) {
         fprintf(stderr, "❌ ASR 工作线程创建失败\n");
         return 1;
@@ -1048,8 +1042,8 @@ int main() {
     clear_audio_queue();
     opencode_close();
     
-    if (g_vad) SherpaOnnxDestroyVoiceActivityDetector(g_vad);
-    if (g_offline_recognizer) SherpaOnnxDestroyOfflineRecognizer(g_offline_recognizer);
+    if (g_asr_stream) SherpaOnnxDestroyOnlineStream(g_asr_stream);
+    if (g_recognizer) SherpaOnnxDestroyOnlineRecognizer(g_recognizer);
     if (g_kws_stream) SherpaOnnxDestroyOnlineStream(g_kws_stream);
     if (g_kws) SherpaOnnxDestroyKeywordSpotter(g_kws);
     
