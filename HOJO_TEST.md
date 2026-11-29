@@ -22,7 +22,11 @@ Hojo 40M V2 的 LM 和 Fine Local ONNX 权重以 BF16 保存。官方 CPU 路径
 - tokenizer.json
 - tokenizer_config.json
 
-使用 Hugging Face CLI：
+可由测试程序自动下载（需要 huggingface_hub）：
+
+    python ./hojo_test.py --download --threads 1
+
+也可以提前使用 Hugging Face CLI 下载：
 
     hf download HojoAI/Hojo-TTS-Light-40M-V2 --local-dir ./hojo-models
 
@@ -41,7 +45,7 @@ Hojo 40M V2 的 LM 和 Fine Local ONNX 权重以 BF16 保存。官方 CPU 路径
 
 ## 运行
 
-    python ./hojo_test.py --models-dir ./hojo-models --threads 1
+    python ./hojo_test.py --download --models-dir ./hojo-models --threads 1
 
 默认分别合成：
 - 中文女声 hojo_zh_f_01
